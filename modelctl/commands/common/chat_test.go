@@ -2,9 +2,12 @@ package common
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -48,6 +51,73 @@ func TestProcessStreamEmptyContent(t *testing.T) {
 	}
 	if msg != nil {
 		t.Fatalf("expected no message, got %v", msg)
+	}
+}
+
+func TestHandlePromptDropsUnansweredUserMessage(t *testing.T) {
+	replies := []string{
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"thinking\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+		"data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello\"}}]}\n\ndata: [DONE]\n\n",
+	}
+
+	var mu sync.Mutex
+	var histories [][]string
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Messages []struct {
+				Role string `json:"role"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decoding request: %v", err)
+		}
+		roles := make([]string, 0, len(request.Messages))
+		for _, message := range request.Messages {
+			roles = append(roles, message.Role)
+		}
+		mu.Lock()
+		histories = append(histories, roles)
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		reply := replies[min(int(calls.Add(1))-1, len(replies)-1)]
+		_, _ = fmt.Fprint(w, reply)
+	}))
+	defer server.Close()
+
+	c := &chatClient{oaiClient: openai.NewClient(option.WithBaseURL(server.URL), option.WithMaxRetries(0))}
+	params := openai.ChatCompletionNewParams{
+		Messages: []openai.ChatCompletionMessageParamUnion{openai.SystemMessage("system")},
+	}
+
+	var err error
+	params, err = c.handlePrompt(params, "first")
+	if err != nil {
+		t.Fatalf("first prompt: unexpected error: %v", err)
+	}
+	if got := len(params.Messages); got != 1 {
+		t.Fatalf("after empty reply: expected only the system message, got %d messages", got)
+	}
+
+	params, err = c.handlePrompt(params, "second")
+	if err != nil {
+		t.Fatalf("second prompt: unexpected error: %v", err)
+	}
+	if got := len(params.Messages); got != 3 {
+		t.Fatalf("after content reply: expected 3 messages, got %d", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := [][]string{{"system", "user"}, {"system", "user"}}
+	if len(histories) != len(want) {
+		t.Fatalf("expected %d requests, got %d", len(want), len(histories))
+	}
+	for i := range want {
+		if !slices.Equal(histories[i], want[i]) {
+			t.Errorf("request %d: expected roles %v, got %v", i+1, want[i], histories[i])
+		}
 	}
 }
 
