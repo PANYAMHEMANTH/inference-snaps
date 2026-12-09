@@ -274,6 +274,7 @@ func (c *chatClient) lookupModelName() error {
 }
 
 func (c *chatClient) handlePrompt(params openai.ChatCompletionNewParams, prompt string) (openai.ChatCompletionNewParams, error) {
+	historyLen := len(params.Messages)
 	params.Messages = append(params.Messages, openai.UserMessage(prompt))
 
 	paramDebugString, _ := json.Marshal(params)
@@ -291,8 +292,11 @@ func (c *chatClient) handlePrompt(params openai.ChatCompletionNewParams, prompt 
 		return params, err
 	}
 
-	// Store previous prompts for context
-	if appendParam != nil {
+	// Store previous prompts for context. If the server produced no assistant
+	// turn, drop the user message again to keep the history alternating.
+	if appendParam == nil {
+		params.Messages = params.Messages[:historyLen]
+	} else {
 		params.Messages = append(params.Messages, *appendParam)
 	}
 	fmt.Println()
